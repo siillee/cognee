@@ -211,3 +211,92 @@ def test_dropping_unsupported_keys_keeps_names_data_and_cognee_keys():
     schema["required"] = ["name"]
 
     assert drop_unsupported_schema_keywords(schema) == schema
+
+
+# A key the allowlist refuses, hidden in data and reached by a ``$ref``.
+HIDDEN = {
+    "title": "Hidden",
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "customBasePath": f"{CANARY_MODULE}.Thing",
+}
+
+
+def _ref_into_property_data(keyword, value, pointer):
+    schema = _schema()
+    schema["properties"]["settings"] = {keyword: value}
+    schema["properties"]["target"] = {"$ref": f"#/properties/settings/{pointer}"}
+    return schema
+
+
+def _ref_into_root_default():
+    schema = _schema()
+    schema["default"] = HIDDEN
+    schema["properties"]["target"] = {"$ref": "#/default"}
+    return schema
+
+
+def _ref_into_defs_entry_data():
+    schema = _schema()
+    schema["$defs"]["Person"]["properties"]["settings"] = {"default": HIDDEN}
+    schema["properties"]["target"] = {"$ref": "#/$defs/Person/properties/settings/default"}
+    return schema
+
+
+REFS_INTO_DATA = {
+    "default": lambda: _ref_into_property_data("default", HIDDEN, "default"),
+    "examples": lambda: _ref_into_property_data("examples", [HIDDEN], "examples/0"),
+    "const": lambda: _ref_into_property_data("const", HIDDEN, "const"),
+    "enum": lambda: _ref_into_property_data("enum", [HIDDEN], "enum/0"),
+    "cognee_key": lambda: _ref_into_property_data(
+        "x-cognee-from-identity", HIDDEN, "x-cognee-from-identity"
+    ),
+    "root_default": _ref_into_root_default,
+    "defs_entry_data": _ref_into_defs_entry_data,
+}
+
+
+@pytest.mark.parametrize("case", REFS_INTO_DATA)
+def test_a_ref_into_data_is_refused_and_nothing_is_imported(canary, case):
+    """The generator reads what a ``$ref`` points at as a schema, data included."""
+    with pytest.raises(InvalidGraphSchemaError, match=r"\$ref") as raised:
+        graph_schema_to_graph_model(REFS_INTO_DATA[case]())
+
+    assert raised.value.status_code == 400
+    assert CANARY_MODULE not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "#/properties/name",
+        "#/$defs/Person/properties/name",
+        "#/$defs/Person%2Fproperties%2Fname",
+        "#/$defs/Person~1properties~1name",
+        "#/$defs/",
+        "#/",
+        "#anchor",
+    ],
+)
+def test_a_ref_that_is_not_a_defs_entry_is_refused_before_the_generator_runs(ref):
+    schema = _schema()
+    schema["properties"]["target"] = {"$ref": ref}
+
+    with (
+        patch("cognee.shared.graph_model_utils.generate") as generate,
+        pytest.raises(InvalidGraphSchemaError, match=r"\$ref"),
+    ):
+        graph_schema_to_graph_model(schema)
+
+    generate.assert_not_called()
+
+
+def test_a_ref_to_a_defs_entry_or_to_the_schema_itself_is_accepted():
+    schema = _schema()
+    schema["definitions"] = {"Tag": {"title": "Tag", "type": "object"}}
+    schema["properties"]["tag"] = {"$ref": "#/definitions/Tag"}
+    schema["properties"]["parent"] = {"anyOf": [{"$ref": "#"}, {"type": "null"}]}
+
+    model = graph_schema_to_graph_model(schema)
+
+    assert {"owner", "tag", "parent"} <= set(model.model_fields)

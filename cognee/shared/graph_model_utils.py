@@ -126,8 +126,14 @@ _DATA_KEYWORDS = frozenset(
 )
 
 
+# The whole schema (``#``) or one ``$defs`` entry by a plain name. Everything under
+# ``$defs`` is validated as a schema, and a plain name has no pointer escape (``~1``,
+# ``%2F``) for the generator to decode into a longer path.
+_LOCAL_REF = re.compile(r"#(/(\$defs|definitions)/[A-Za-z0-9_.-]+)?")
+
+
 def _validate_schema_keywords(schema: Any, path: str = "#") -> None:
-    """Raise unless ``schema`` uses only allowed keywords and in-document ``$ref`` values.
+    """Raise unless ``schema`` uses only allowed keywords and ``$ref`` values.
 
     The schema arrives over the HTTP API from the caller, and the generator's output is
     executed, so two things are refused here, at any depth:
@@ -137,8 +143,11 @@ def _validate_schema_keywords(schema: Any, path: str = "#") -> None:
       and are not checked.
     - a ``$ref`` that points outside the document. The generator resolves ``$ref``
       natively: an ``http(s)://`` URL is fetched from the server and a path is read from
-      the server's disk. Only pointers into the same document (``#/$defs/Node``), which
-      is what Pydantic emits for nested models, are legitimate.
+      the server's disk.
+    - a ``$ref`` into the document that is not ``#`` or ``#/$defs/Name``, which is what
+      Pydantic emits for nested models. The generator reads whatever a ``$ref`` points
+      at as a schema, so one that reached data (``#/properties/x/default``) would have
+      the keys this check never saw there read as keywords.
     """
     if isinstance(schema, bool):
         return
@@ -158,6 +167,11 @@ def _validate_schema_keywords(schema: Any, path: str = "#") -> None:
                 raise ExternalSchemaReferenceError(
                     f"graph_model contains an external $ref ({value!r}). Only in-document "
                     "references starting with '#' are allowed; URLs and file paths are not fetched."
+                )
+            if not _LOCAL_REF.fullmatch(value):
+                raise InvalidGraphSchemaError(
+                    f"graph_model schema's '$ref' at {key_path} is {value!r}. A reference "
+                    "must be '#' or name one '$defs' entry, as in '#/$defs/Name'."
                 )
         elif key in _SCHEMA_KEYWORDS:
             if isinstance(value, list):
